@@ -5,11 +5,10 @@ import { faShareFromSquare } from '@fortawesome/free-regular-svg-icons';
 import { faRefresh, faFileLines, faFileExcel, faFolder } from '@fortawesome/free-solid-svg-icons';
 import type { PlasmoCSConfig } from 'plasmo';
 import { getTreeData, loadAllFileList } from '../services/export-service';
-import type { TreeDataNode } from '../types/feishu';
+import type { FeishuFile, LoadProgress, TreeDataNode } from '../types/feishu';
 import { getFileExtensionByObjType, getFileTypeByObjType } from '../utils/common';
 import { createExportTask, download, waitForExportResult } from '../api/feishu-api';
 import { getCurrentTimestamp, getLocalStorageData, sleep } from '../utils/common';
-import type { FeishuFile } from '../types/feishu';
 import JSZip from 'jszip';
 import saveAs from 'file-saver';
 
@@ -53,8 +52,37 @@ const Menu: React.FC = () => {
     const [checkedKeys, setCheckedKeys] = useState<React.Key[]>([]);
     const [selectedKeys, setSelectedKeys] = useState<React.Key[]>([]);
     const [isRefreshing, setIsRefreshing] = useState(false);
+    const [refreshProgress, setRefreshProgress] = useState<LoadProgress | null>(null);
     const [isLoading, setIsLoading] = useState(false);
     const [api, contextHolder] = notification.useNotification();
+
+    /**
+     * 渲染加载/刷新进度通知内容
+     */
+    const renderProgressDescription = (progress: LoadProgress) => (
+        <div>
+            <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: '12px', marginBottom: '4px' }}>
+                <span>{progress.stage}</span>
+                <span style={{ color: '#8c8c8c' }}>已发现 {progress.fileCount} 个文件</span>
+            </div>
+            <Progress percent={progress.percent} size="small" status="active" />
+            {progress.currentItem && (
+                <div
+                    style={{
+                        fontSize: '12px',
+                        color: '#8c8c8c',
+                        marginTop: '2px',
+                        overflow: 'hidden',
+                        textOverflow: 'ellipsis',
+                        whiteSpace: 'nowrap'
+                    }}
+                    title={progress.currentItem}
+                >
+                    {progress.currentItem}
+                </div>
+            )}
+        </div>
+    );
 
     /**
      * 导出选定的文档
@@ -247,7 +275,14 @@ const Menu: React.FC = () => {
         console.log('loadDataAndShowModal: 开始加载数据');
         setIsLoading(true);
         try {
-            await loadAllFileList();
+            await loadAllFileList((progress) => {
+                api['info']({
+                    key: 'loading notification',
+                    message: '文档批量导出',
+                    description: renderProgressDescription(progress),
+                    duration: null,
+                });
+            });
             const data = await getTreeData();
             console.log('loadDataAndShowModal: 获取树形数据成功', data);
 
@@ -310,8 +345,20 @@ const Menu: React.FC = () => {
      * 刷新文件列表
      */
     const handleRefresh = async () => {
+        if (isRefreshing) {
+            return;
+        }
         console.log('handleRefresh: 开始刷新文件列表');
         setIsRefreshing(true);
+        const initialProgress: LoadProgress = {
+            percent: 0,
+            stage: '准备刷新文件列表...',
+            fileCount: 0,
+            folderCount: 0
+        };
+        setRefreshProgress(initialProgress);
+        let latestProgress: LoadProgress = initialProgress;
+
         try {
             // 清除缓存，强制重新加载
             await new Promise<void>(resolve => chrome.storage.local.remove(['lastLoadTime', 'feishuFileList', 'feishuFolderList', 'feishuTreeData'], () => resolve()));
@@ -320,12 +367,21 @@ const Menu: React.FC = () => {
             api['info']({
                 key: 'refresh notification',
                 message: '刷新文件列表',
-                description: '正在重新加载文件列表，请稍候...',
+                description: renderProgressDescription(initialProgress),
                 duration: null,
             });
 
             // 重新加载文件列表
-            await loadAllFileList();
+            await loadAllFileList((progress) => {
+                latestProgress = progress;
+                setRefreshProgress(progress);
+                api['info']({
+                    key: 'refresh notification',
+                    message: '刷新文件列表',
+                    description: renderProgressDescription(progress),
+                    duration: null,
+                });
+            });
             console.log('handleRefresh: 文件列表重新加载完成');
 
             // 重新获取树形数据
@@ -336,7 +392,7 @@ const Menu: React.FC = () => {
             api['success']({
                 key: 'refresh notification',
                 message: '刷新文件列表',
-                description: '文件列表刷新完成！',
+                description: `文件列表刷新完成，共加载 ${latestProgress.fileCount} 个文件！`,
                 duration: 3,
             });
         } catch (error) {
@@ -350,6 +406,7 @@ const Menu: React.FC = () => {
             });
         } finally {
             setIsRefreshing(false);
+            setRefreshProgress(null);
             console.log('handleRefresh: 刷新过程结束');
         }
     };
@@ -408,11 +465,46 @@ const Menu: React.FC = () => {
                 open={isModalOpen} 
                 onOk={handleOk} 
                 okText='确认' 
+                okButtonProps={{ disabled: isRefreshing }}
                 onCancel={handleCancel} 
                 cancelText='取消'
                 width={600}
                 style={{ top: 20 }}
             >
+                {isRefreshing && refreshProgress && (
+                    <div
+                        style={{
+                            marginTop: '12px',
+                            padding: '10px 12px',
+                            backgroundColor: '#fafafa',
+                            border: '1px solid #f0f0f0',
+                            borderRadius: '6px'
+                        }}
+                    >
+                        <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: '12px', marginBottom: '4px' }}>
+                            <span style={{ fontWeight: 500 }}>{refreshProgress.stage}</span>
+                            <span style={{ color: '#8c8c8c' }}>
+                                已发现 {refreshProgress.fileCount} 个文件，{refreshProgress.folderCount} 个文件夹
+                            </span>
+                        </div>
+                        <Progress percent={refreshProgress.percent} size="small" status="active" />
+                        {refreshProgress.currentItem && (
+                            <div
+                                style={{
+                                    fontSize: '12px',
+                                    color: '#8c8c8c',
+                                    marginTop: '2px',
+                                    overflow: 'hidden',
+                                    textOverflow: 'ellipsis',
+                                    whiteSpace: 'nowrap'
+                                }}
+                                title={refreshProgress.currentItem}
+                            >
+                                当前扫描：{refreshProgress.currentItem}
+                            </div>
+                        )}
+                    </div>
+                )}
                 <div style={{ maxHeight: '400px', overflow: 'auto', marginTop: '15px', marginBottom: '15px' }}>
                     <Tree
                         checkable

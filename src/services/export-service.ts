@@ -26,7 +26,8 @@ import type {
     TreeNode,
     FeishuApiResponse,
     ExportTaskResponse,
-    ExportResultResponse
+    ExportResultResponse,
+    LoadProgress
 } from '../types/feishu';
 
 export const config: PlasmoCSConfig = {
@@ -152,8 +153,9 @@ function buildTreeStructure(files: FeishuFile[], folders: FeishuFolder[]): TreeN
 
 /**
  * @description 加载所有文件列表
+ * @param onProgress 可选的进度回调
  */
-async function loadAllFileList() {
+async function loadAllFileList(onProgress?: (progress: LoadProgress) => void) {
     console.log('new loadAllFileList');
     analytics.trackPageView('/loadAllFileList', '开始加载文件列表');
     
@@ -167,15 +169,49 @@ async function loadAllFileList() {
         { path: '我的知识库', obj_token: 'virtual_knowledge_base', name: '我的知识库', parentToken: undefined, url: undefined }
     );
 
-    // 1. 加载我的空间数据 - 放到"我的文件夹"下
+    const VIRTUAL_ROOT_COUNT = 3;
+    let currentPercent = 0;
+
+    const reportProgress = (percent: number, stage: string, currentItem?: string) => {
+        currentPercent = Math.max(currentPercent, Math.min(100, Math.round(percent)));
+        onProgress?.({
+            percent: currentPercent,
+            stage,
+            currentItem,
+            fileCount: fileList.length,
+            folderCount: Math.max(0, folderList.length - VIRTUAL_ROOT_COUNT)
+        });
+    };
+
+    const createSubProgressReporter = (start: number, end: number, stage: string) => {
+        let localPercent = start;
+        const ceiling = Math.max(start, end - 0.5);
+        return (itemName: string) => {
+            localPercent = Math.min(ceiling, localPercent + (ceiling - localPercent) * 0.15);
+            reportProgress(localPercent, stage, itemName);
+        };
+    };
+
+    reportProgress(0, '准备加载文件列表...');
+
+    // 1. 加载我的空间数据 - 放到"我的文件夹"下 (0% -> 33%)
     console.log('开始加载我的空间数据...');
+    reportProgress(2, '正在加载「我的文件夹」');
     try {
         const mySpaceFolder = await fetchFolders();
         console.log("mySpaceFolder", mySpaceFolder);
+        const myNodes = mySpaceFolder?.node_list || [];
+        const totalMyItems = myNodes.length + 1; // 包含根目录文件
         
         // 处理我的空间文件夹
-        for (const token of mySpaceFolder.node_list) {
+        for (let i = 0; i < myNodes.length; i++) {
+            const token = myNodes[i];
             const folder = mySpaceFolder.entities.nodes[token];
+            if (!folder) continue;
+            const start = 2 + (i / totalMyItems) * 31;
+            const end = 2 + ((i + 1) / totalMyItems) * 31;
+            const onStep = createSubProgressReporter(start, end, '正在加载「我的文件夹」');
+
             folderList.push({ 
                 path: `我的文件夹/${folder.name}`, 
                 obj_token: folder.obj_token, 
@@ -183,25 +219,40 @@ async function loadAllFileList() {
                 parentToken: 'virtual_my_files',
                 url: folder.url
             });
-            await getFileList(token, `我的文件夹/${folder.name}`, fileList, folderList, 'virtual_my_files');
+            reportProgress(start, '正在加载「我的文件夹」', `我的文件夹/${folder.name}`);
+            await getFileList(token, `我的文件夹/${folder.name}`, fileList, folderList, 'virtual_my_files', onStep);
+            reportProgress(end, '正在加载「我的文件夹」', `我的文件夹/${folder.name}`);
         }
         
         // 处理我的空间根目录文件
-        await getFileList('', '我的文件夹', fileList, folderList, 'virtual_my_files');
+        const rootStart = 2 + (myNodes.length / totalMyItems) * 31;
+        const onRootStep = createSubProgressReporter(rootStart, 33, '正在加载「我的文件夹」');
+        reportProgress(rootStart, '正在加载「我的文件夹」', '我的文件夹（根目录）');
+        await getFileList('', '我的文件夹', fileList, folderList, 'virtual_my_files', onRootStep);
+        reportProgress(33, '「我的文件夹」加载完成');
     } catch (error) {
         console.log('加载我的空间数据时出错:', error);
         analytics.trackError('加载我的空间数据时出错');
+        reportProgress(33, '「我的文件夹」加载完成');
     }
 
-    // 2. 加载共享空间数据 - 放到"共享文件夹"下
+    // 2. 加载共享空间数据 - 放到"共享文件夹"下 (33% -> 66%)
     console.log('开始加载共享空间数据...');
+    reportProgress(35, '正在加载「共享文件夹」');
     try {
         const shareSpaceFolder = await fetchShareFolders();
         console.log("shareSpaceFolder", shareSpaceFolder);
+        const shareNodes = shareSpaceFolder?.node_list || [];
         
         // 处理共享空间文件夹
-        for (const token of shareSpaceFolder.node_list) {
+        for (let i = 0; i < shareNodes.length; i++) {
+            const token = shareNodes[i];
             const folder = shareSpaceFolder.entities.nodes[token];
+            if (!folder) continue;
+            const start = 35 + (i / shareNodes.length) * 31;
+            const end = 35 + ((i + 1) / shareNodes.length) * 31;
+            const onStep = createSubProgressReporter(start, end, '正在加载「共享文件夹」');
+
             folderList.push({ 
                 path: `共享文件夹/${folder.name}`, 
                 obj_token: folder.obj_token, 
@@ -209,26 +260,39 @@ async function loadAllFileList() {
                 parentToken: 'virtual_shared_files',
                 url: folder.url
             });
-            await getFileList(token, `共享文件夹/${folder.name}`, fileList, folderList, 'virtual_shared_files');
+            reportProgress(start, '正在加载「共享文件夹」', `共享文件夹/${folder.name}`);
+            await getFileList(token, `共享文件夹/${folder.name}`, fileList, folderList, 'virtual_shared_files', onStep);
+            reportProgress(end, '正在加载「共享文件夹」', `共享文件夹/${folder.name}`);
         }
+        reportProgress(66, '「共享文件夹」加载完成');
     } catch (error) {
         console.log('加载共享空间数据时出错:', error);
         analytics.trackError('加载共享空间数据时出错');
+        reportProgress(66, '「共享文件夹」加载完成');
     }
     
-    // 3. 加载知识库数据 - 放到"我的知识库"下
+    // 3. 加载知识库数据 - 放到"我的知识库"下 (66% -> 95%)
     console.log('开始加载知识库数据...');
+    reportProgress(68, '正在加载「我的知识库」');
     try {
         const wikiSpaces = await fetchWikiSpaces();
-        for (const space of wikiSpaces) {
+        const spaces = wikiSpaces || [];
+        for (let i = 0; i < spaces.length; i++) {
+            const space = spaces[i];
+            const start = 68 + (i / spaces.length) * 27;
+            const end = 68 + ((i + 1) / spaces.length) * 27;
+            const onStep = createSubProgressReporter(start, end, '正在加载「我的知识库」');
+            const safeSpaceName = space.space_name.replace(/\//g, '-');
+
             const spaceNode: FeishuFolder = {
                 path: `我的知识库/${space.space_name}`,
                 obj_token: space.root_token,
-                name: space.space_name.replace(/\//g, '-'),
+                name: safeSpaceName,
                 parentToken: 'virtual_knowledge_base',
                 url: ''
             };
             folderList.push(spaceNode);
+            reportProgress(start, '正在加载「我的知识库」', `我的知识库/${safeSpaceName}`);
             const childrenInfo = await fetchWikiNodeChildren(space.space_id, space.root_token);
             if (childrenInfo && childrenInfo.data && childrenInfo.data.tree) {
                 const { nodes, child_map } = childrenInfo.data.tree;
@@ -236,29 +300,36 @@ async function loadAllFileList() {
                 for (const childToken of childrenTokens) {
                     const childNode = nodes[childToken];
                     if (childNode) {
-                        await processWikiNode(childNode, `我的知识库/${space.space_name.replace(/\//g, '-')}`, fileList, folderList, space.space_id, space.root_token);
+                        await processWikiNode(childNode, `我的知识库/${safeSpaceName}`, fileList, folderList, space.space_id, space.root_token, onStep);
                     }
                 }
             }
+            reportProgress(end, '正在加载「我的知识库」', `我的知识库/${safeSpaceName}`);
         }
+        reportProgress(95, '「我的知识库」加载完成');
     } catch (error) {
         console.log('加载知识库数据时出错:', error);
         analytics.trackError('加载知识库数据时出错');
+        reportProgress(95, '「我的知识库」加载完成');
     }
     
-    // 构建树形结构
+    // 构建树形结构 (95% -> 100%)
+    reportProgress(96, '正在整理目录结构...');
     const treeData = buildTreeStructure(fileList, folderList);
     
     console.log("load result, fileList", fileList, "folderList", folderList, "treeData", treeData);
     
     // 存储数据
-    chrome.storage.local.set({ 
-        'lastLoadTime': new Date().getTime(),
-        'lastHostName': window.location.hostname,
-        'feishuFileList': fileList,
-        'feishuFolderList': folderList,
-        'feishuTreeData': treeData  // 新增：直接存储树形结构
+    await new Promise<void>(resolve => {
+        chrome.storage.local.set({ 
+            'lastLoadTime': new Date().getTime(),
+            'lastHostName': window.location.hostname,
+            'feishuFileList': fileList,
+            'feishuFolderList': folderList,
+            'feishuTreeData': treeData  // 新增：直接存储树形结构
+        }, () => resolve());
     });
+    reportProgress(100, '文件列表加载完成');
     analytics.trackPageView('/loadAllFileList/success', '文件列表加载成功');
 }
 
@@ -269,8 +340,16 @@ async function loadAllFileList() {
  * @param fileList 文件列表
  * @param folderList 文件夹列表
  * @param parentToken 父文件夹 obj_token 
+ * @param onStep 扫描进度回调
  */
-async function getFileList(obj_token: string, folder_path: string, fileList: FeishuFile[], folderList: FeishuFolder[], parentToken?: string) {
+async function getFileList(
+    obj_token: string,
+    folder_path: string,
+    fileList: FeishuFile[],
+    folderList: FeishuFolder[],
+    parentToken?: string,
+    onStep?: (itemPath: string) => void
+) {
     try {
         const ret = obj_token ? await fetchChildrenList(obj_token) : await fetchMySpaceFileList();
 
@@ -287,9 +366,10 @@ async function getFileList(obj_token: string, folder_path: string, fileList: Fei
             }
             
             if (node.obj_token != obj_token && node.type == 0) {
-                await getFileList(node.obj_token, `${folder_path}/${node.name.replace(/\//g, '-')}`, fileList, folderList, node.obj_token);
-                let path = `${folder_path}/${node.name.replace(/\//g, '-')}`;
-                folderList.push({ path: path, obj_token: node.obj_token, name: node.name.replace(/\//g, '-'), parentToken: obj_token, url: node.url }); 
+                const subPath = `${folder_path}/${node.name.replace(/\//g, '-')}`;
+                onStep?.(subPath);
+                await getFileList(node.obj_token, subPath, fileList, folderList, node.obj_token, onStep);
+                folderList.push({ path: subPath, obj_token: node.obj_token, name: node.name.replace(/\//g, '-'), parentToken: obj_token, url: node.url }); 
             } else if (node.obj_token != obj_token && node.type != 0) {
                 // 检查URL是否存在
                 if (!node.url) {
@@ -397,8 +477,18 @@ async function getTreeData(): Promise<TreeDataNode[]> {
  * @param fileList 文件列表
  * @param folderList 文件夹列表
  * @param spaceId 知识库ID
+ * @param parentToken 父节点token
+ * @param onStep 扫描进度回调
  */
-async function processWikiNode(node: WikiNode, path: string, fileList: FeishuFile[], folderList: FeishuFolder[], spaceId: string, parentToken?: string) {
+async function processWikiNode(
+    node: WikiNode,
+    path: string,
+    fileList: FeishuFile[],
+    folderList: FeishuFolder[],
+    spaceId: string,
+    parentToken?: string,
+    onStep?: (itemPath: string) => void
+) {
     const currentPath = `${path}/${node.title.replace(/\//g, '-')}`;
     if (node.has_child) {
         const folder: FeishuFolder = {
@@ -409,6 +499,7 @@ async function processWikiNode(node: WikiNode, path: string, fileList: FeishuFil
             url: node.url
         };
         folderList.push(folder);
+        onStep?.(currentPath);
 
         const childrenInfo = await fetchWikiNodeChildren(spaceId, node.wiki_token);
         if (childrenInfo && childrenInfo.data && childrenInfo.data.tree) {
@@ -417,7 +508,7 @@ async function processWikiNode(node: WikiNode, path: string, fileList: FeishuFil
             for (const childToken of childrenTokens) {
                 const childNode = nodes[childToken];
                 if (childNode) {
-                    await processWikiNode(childNode, currentPath, fileList, folderList, spaceId, node.obj_token);
+                    await processWikiNode(childNode, currentPath, fileList, folderList, spaceId, node.obj_token, onStep);
                 }
             }
         }

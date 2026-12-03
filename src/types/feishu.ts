@@ -225,3 +225,29 @@ export interface ExportResultResponse {
         };
     };
 }
+
+/**
+ * @description 加载文件列表进度信息
+ */
+export interface LoadProgress {
+    /**
+     * @description 进度百分比 (0 - 100)
+     */
+    percent: number;
+    /**
+     * @description 当前阶段描述
+     */
+    stage: string;
+    /**
+     * @description 当前正在扫描的目录或知识库名称
+     */
+    currentItem?: string;
+    /**
+     * @description 已扫描到的文件数量
+     */
+    fileCount: number;
+    /**
+     * @description 已扫描到的文件夹数量
+     */
+    folderCount: number;
+}
