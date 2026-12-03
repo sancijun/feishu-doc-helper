@@ -526,7 +526,419 @@ async function processWikiNode(
 }
 
 
+/**
+ * @description 获取初始虚拟根节点（用于按需懒加载，秒开弹窗）
+ */
+function getInitialRootNodes(): TreeDataNode[] {
+    return [
+        {
+            title: '我的文件夹',
+            key: 'virtual_my_files',
+            type: 'folder',
+            sourceType: 'virtual_my_files',
+            obj_token: 'virtual_my_files',
+            path: '我的文件夹',
+            checkable: true,
+            selectable: false,
+            isLeaf: false
+        },
+        {
+            title: '共享文件夹',
+            key: 'virtual_shared_files',
+            type: 'folder',
+            sourceType: 'virtual_shared_files',
+            obj_token: 'virtual_shared_files',
+            path: '共享文件夹',
+            checkable: true,
+            selectable: false,
+            isLeaf: false
+        },
+        {
+            title: '我的知识库',
+            key: 'virtual_knowledge_base',
+            type: 'folder',
+            sourceType: 'virtual_knowledge_base',
+            obj_token: 'virtual_knowledge_base',
+            path: '我的知识库',
+            checkable: true,
+            selectable: false,
+            isLeaf: false
+        }
+    ];
+}
+
+/**
+ * @description 按需加载单个节点的直接子节点（仅拉取一层，不递归）
+ * @param node 要展开的树节点
+ */
+async function loadNodeChildren(node: TreeDataNode): Promise<TreeDataNode[]> {
+    const folders: TreeDataNode[] = [];
+    const files: TreeDataNode[] = [];
+    const sourceType = node.sourceType || (node.type === 'folder' ? 'drive_folder' : 'file');
+
+    try {
+        if (sourceType === 'virtual_my_files') {
+            const mySpaceFolder = await fetchFolders();
+            const myNodes = mySpaceFolder?.node_list || [];
+            for (const token of myNodes) {
+                const folder = mySpaceFolder?.entities?.nodes?.[token];
+                if (!folder || !folder.obj_token) continue;
+                const safeName = (folder.name || '未命名文件夹').replace(/\//g, '-');
+                folders.push({
+                    title: safeName,
+                    key: folder.obj_token,
+                    type: 'folder',
+                    sourceType: 'drive_folder',
+                    obj_token: folder.obj_token,
+                    path: `我的文件夹/${safeName}`,
+                    url: folder.url,
+                    checkable: true,
+                    selectable: false,
+                    isLeaf: false
+                });
+            }
+
+            const rootFilesRet = await fetchMySpaceFileList();
+            const rootNodeList = rootFilesRet?.data?.node_list || [];
+            for (const nodeId of rootNodeList) {
+                const item = rootFilesRet?.data?.entities?.nodes?.[nodeId];
+                if (!item || !item.obj_token || item.type == 0 || !item.url) continue;
+                const safeName = (item.name || '未命名文件').replace(/\//g, '-');
+                files.push({
+                    title: safeName,
+                    key: item.obj_token,
+                    type: 'file',
+                    sourceType: 'file',
+                    obj_token: item.obj_token,
+                    obj_type: item.type,
+                    path: '我的文件夹',
+                    url: item.url,
+                    checkable: true,
+                    selectable: false,
+                    isLeaf: true
+                });
+            }
+        } else if (sourceType === 'virtual_shared_files') {
+            const shareSpaceFolder = await fetchShareFolders();
+            const shareNodes = shareSpaceFolder?.node_list || [];
+            for (const token of shareNodes) {
+                const folder = shareSpaceFolder?.entities?.nodes?.[token];
+                if (!folder || !folder.obj_token) continue;
+                const safeName = (folder.name || '未命名文件夹').replace(/\//g, '-');
+                folders.push({
+                    title: safeName,
+                    key: folder.obj_token,
+                    type: 'folder',
+                    sourceType: 'drive_folder',
+                    obj_token: folder.obj_token,
+                    path: `共享文件夹/${safeName}`,
+                    url: folder.url,
+                    checkable: true,
+                    selectable: false,
+                    isLeaf: false
+                });
+            }
+        } else if (sourceType === 'virtual_knowledge_base') {
+            const wikiSpaces = await fetchWikiSpaces();
+            for (const space of wikiSpaces || []) {
+                if (!space.root_token) continue;
+                const safeName = (space.space_name || '未命名知识库').replace(/\//g, '-');
+                folders.push({
+                    title: safeName,
+                    key: space.root_token,
+                    type: 'folder',
+                    sourceType: 'wiki_space',
+                    obj_token: space.root_token,
+                    path: `我的知识库/${safeName}`,
+                    spaceId: space.space_id,
+                    wikiToken: space.root_token,
+                    checkable: true,
+                    selectable: false,
+                    isLeaf: false
+                });
+            }
+        } else if (sourceType === 'drive_folder') {
+            const ret = await fetchChildrenList(node.obj_token);
+            const childIds = ret?.data?.node_list || [];
+            for (const nodeId of childIds) {
+                const item = ret?.data?.entities?.nodes?.[nodeId];
+                if (!item || !item.obj_token || item.obj_token === node.obj_token) continue;
+                const safeName = (item.name || '未命名文件').replace(/\//g, '-');
+                if (item.type == 0) {
+                    folders.push({
+                        title: safeName,
+                        key: item.obj_token,
+                        type: 'folder',
+                        sourceType: 'drive_folder',
+                        obj_token: item.obj_token,
+                        path: `${node.path}/${safeName}`,
+                        url: item.url,
+                        checkable: true,
+                        selectable: false,
+                        isLeaf: false
+                    });
+                } else if (item.url) {
+                    files.push({
+                        title: safeName,
+                        key: item.obj_token,
+                        type: 'file',
+                        sourceType: 'file',
+                        obj_token: item.obj_token,
+                        obj_type: item.type,
+                        path: node.path,
+                        url: item.url,
+                        checkable: true,
+                        selectable: false,
+                        isLeaf: true
+                    });
+                }
+            }
+        } else if ((sourceType === 'wiki_space' || sourceType === 'wiki_node') && node.spaceId && node.wikiToken) {
+            const childrenInfo = await fetchWikiNodeChildren(node.spaceId, node.wikiToken);
+            if (childrenInfo?.data?.tree) {
+                const { nodes, child_map } = childrenInfo.data.tree;
+                const childrenTokens = child_map[node.wikiToken] || [];
+                for (const childToken of childrenTokens) {
+                    const childNode = nodes[childToken];
+                    if (!childNode || !childNode.obj_token) continue;
+                    const safeTitle = (childNode.title || '未命名文档').replace(/\//g, '-');
+                    if (childNode.has_child) {
+                        folders.push({
+                            title: safeTitle,
+                            key: childNode.obj_token,
+                            type: 'folder',
+                            sourceType: 'wiki_node',
+                            obj_token: childNode.obj_token,
+                            obj_type: childNode.obj_type,
+                            path: `${node.path}/${safeTitle}`,
+                            url: childNode.url,
+                            spaceId: node.spaceId,
+                            wikiToken: childNode.wiki_token,
+                            checkable: true,
+                            selectable: false,
+                            isLeaf: false
+                        });
+                    } else {
+                        files.push({
+                            title: safeTitle,
+                            key: childNode.obj_token,
+                            type: 'file',
+                            sourceType: 'file',
+                            obj_token: childNode.obj_token,
+                            obj_type: childNode.obj_type,
+                            path: node.path,
+                            url: childNode.url,
+                            checkable: true,
+                            selectable: false,
+                            isLeaf: true
+                        });
+                    }
+                }
+            }
+        }
+    } catch (error) {
+        console.error('loadNodeChildren error:', error);
+    }
+
+    return [...folders, ...files];
+}
+
+/**
+ * @description 按需收集用户勾选节点下的所有文件（仅递归扫描被勾选的文件夹/知识库）
+ * @param selectedNodes 最小勾选节点集合（已去除被勾选文件夹下的冗余子节点）
+ * @param onProgress 可选的扫描进度回调
+ */
+async function collectFilesForSelectedNodes(
+    selectedNodes: TreeDataNode[],
+    onProgress?: (progress: LoadProgress) => void
+): Promise<FeishuFile[]> {
+    const fileList: FeishuFile[] = [];
+    const folderList: FeishuFolder[] = [];
+    const directFiles = selectedNodes.filter(node => node.type === 'file');
+    const folderNodes = selectedNodes.filter(node => node.type === 'folder');
+
+    for (const fileNode of directFiles) {
+        if (!fileNode.obj_token || fileNode.obj_type === undefined) continue;
+        fileList.push({
+            obj_token: fileNode.obj_token,
+            obj_type: fileNode.obj_type,
+            name: fileNode.title.replace(/\//g, '-'),
+            url: fileNode.url || '',
+            parentToken: '',
+            path: fileNode.path || ''
+        });
+    }
+
+    if (folderNodes.length === 0) {
+        return deduplicateFiles(fileList);
+    }
+
+    let currentPercent = 0;
+    const reportProgress = (percent: number, stage: string, currentItem?: string) => {
+        currentPercent = Math.max(currentPercent, Math.min(100, Math.round(percent)));
+        onProgress?.({
+            percent: currentPercent,
+            stage,
+            currentItem,
+            fileCount: fileList.length,
+            folderCount: folderList.length
+        });
+    };
+
+    const createSubProgressReporter = (start: number, end: number, stage: string) => {
+        let localPercent = start;
+        const ceiling = Math.max(start, end - 0.5);
+        return (itemName: string) => {
+            localPercent = Math.min(ceiling, localPercent + (ceiling - localPercent) * 0.15);
+            reportProgress(localPercent, stage, itemName);
+        };
+    };
+
+    reportProgress(2, `正在扫描所选目录 (0/${folderNodes.length})`);
+
+    for (let i = 0; i < folderNodes.length; i++) {
+        const node = folderNodes[i];
+        const stage = `正在扫描所选目录 (${i + 1}/${folderNodes.length})`;
+        const start = 2 + (i / folderNodes.length) * 95;
+        const end = 2 + ((i + 1) / folderNodes.length) * 95;
+        const onStep = createSubProgressReporter(start, end, stage);
+        const sourceType = node.sourceType || 'drive_folder';
+
+        reportProgress(start, stage, node.path || node.title);
+
+        try {
+            if (sourceType === 'virtual_my_files') {
+                const mySpaceFolder = await fetchFolders();
+                const myNodes = mySpaceFolder?.node_list || [];
+                for (const token of myNodes) {
+                    const folder = mySpaceFolder?.entities?.nodes?.[token];
+                    if (!folder) continue;
+                    const safeName = (folder.name || '未命名文件夹').replace(/\//g, '-');
+                    const folderPath = `我的文件夹/${safeName}`;
+                    folderList.push({
+                        path: folderPath,
+                        obj_token: folder.obj_token,
+                        name: safeName,
+                        parentToken: 'virtual_my_files',
+                        url: folder.url
+                    });
+                    onStep(folderPath);
+                    await getFileList(token, folderPath, fileList, folderList, 'virtual_my_files', onStep);
+                }
+                onStep('我的文件夹（根目录）');
+                await getFileList('', '我的文件夹', fileList, folderList, 'virtual_my_files', onStep);
+            } else if (sourceType === 'virtual_shared_files') {
+                const shareSpaceFolder = await fetchShareFolders();
+                const shareNodes = shareSpaceFolder?.node_list || [];
+                for (const token of shareNodes) {
+                    const folder = shareSpaceFolder?.entities?.nodes?.[token];
+                    if (!folder) continue;
+                    const safeName = (folder.name || '未命名文件夹').replace(/\//g, '-');
+                    const folderPath = `共享文件夹/${safeName}`;
+                    folderList.push({
+                        path: folderPath,
+                        obj_token: folder.obj_token,
+                        name: safeName,
+                        parentToken: 'virtual_shared_files',
+                        url: folder.url
+                    });
+                    onStep(folderPath);
+                    await getFileList(token, folderPath, fileList, folderList, 'virtual_shared_files', onStep);
+                }
+            } else if (sourceType === 'virtual_knowledge_base') {
+                const wikiSpaces = await fetchWikiSpaces();
+                for (const space of wikiSpaces || []) {
+                    const safeSpaceName = (space.space_name || '未命名知识库').replace(/\//g, '-');
+                    const spacePath = `我的知识库/${safeSpaceName}`;
+                    onStep(spacePath);
+                    const childrenInfo = await fetchWikiNodeChildren(space.space_id, space.root_token);
+                    if (childrenInfo?.data?.tree) {
+                        const { nodes, child_map } = childrenInfo.data.tree;
+                        const childrenTokens = child_map[space.root_token] || [];
+                        for (const childToken of childrenTokens) {
+                            const childNode = nodes[childToken];
+                            if (childNode) {
+                                await processWikiNode(childNode, spacePath, fileList, folderList, space.space_id, space.root_token, onStep);
+                            }
+                        }
+                    }
+                }
+            } else if (sourceType === 'drive_folder') {
+                await getFileList(node.obj_token, node.path || node.title, fileList, folderList, node.obj_token, onStep);
+            } else if ((sourceType === 'wiki_space' || sourceType === 'wiki_node') && node.spaceId && node.wikiToken) {
+                const childrenInfo = await fetchWikiNodeChildren(node.spaceId, node.wikiToken);
+                if (childrenInfo?.data?.tree) {
+                    const { nodes, child_map } = childrenInfo.data.tree;
+                    const childrenTokens = child_map[node.wikiToken] || [];
+                    for (const childToken of childrenTokens) {
+                        const childNode = nodes[childToken];
+                        if (childNode) {
+                            await processWikiNode(childNode, node.path || node.title, fileList, folderList, node.spaceId, node.obj_token, onStep);
+                        }
+                    }
+                }
+            }
+        } catch (error) {
+            console.error(`collectFilesForSelectedNodes: 扫描 ${node.path} 出错:`, error);
+        }
+
+        reportProgress(end, stage, node.path || node.title);
+    }
+
+    const result = deduplicateFiles(fileList);
+    reportProgress(100, '所选目录扫描完成');
+
+    // 将扫描到的文件增量合并进本地缓存，兼容文档漫游功能
+    mergeFilesToLocalCache(result).catch(err => console.warn('mergeFilesToLocalCache error:', err));
+
+    return result;
+}
+
+/**
+ * @description 按 obj_token 去重文件列表
+ */
+function deduplicateFiles(files: FeishuFile[]): FeishuFile[] {
+    const map = new Map<string, FeishuFile>();
+    for (const file of files) {
+        if (file.obj_token && !map.has(file.obj_token)) {
+            map.set(file.obj_token, file);
+        }
+    }
+    return Array.from(map.values());
+}
+
+/**
+ * @description 将按需扫描到的文件增量合并到 chrome.storage.local，兼容文档漫游功能
+ */
+async function mergeFilesToLocalCache(newFiles: FeishuFile[]) {
+    if (newFiles.length === 0) return;
+    const existing = (await getLocalStorageData('feishuFileList')) as FeishuFile[] | undefined;
+    const mergedMap = new Map<string, FeishuFile>();
+    if (Array.isArray(existing)) {
+        for (const file of existing) {
+            if (file?.obj_token) {
+                mergedMap.set(file.obj_token, file);
+            }
+        }
+    }
+    for (const file of newFiles) {
+        if (file?.obj_token) {
+            mergedMap.set(file.obj_token, file);
+        }
+    }
+    await new Promise<void>(resolve => {
+        chrome.storage.local.set({
+            feishuFileList: Array.from(mergedMap.values()),
+            lastHostName: window.location.hostname
+        }, () => resolve());
+    });
+}
+
+
 export { 
     loadAllFileList, 
-    getTreeData
+    getTreeData,
+    getInitialRootNodes,
+    loadNodeChildren,
+    collectFilesForSelectedNodes
 };

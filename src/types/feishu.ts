@@ -161,6 +161,18 @@ export interface WikiTreeResponse {
 }
 
 /**
+ * @description 树节点来源类型（用于按需加载与按需导出）
+ */
+export type TreeNodeSourceType =
+    | 'virtual_my_files'
+    | 'virtual_shared_files'
+    | 'virtual_knowledge_base'
+    | 'drive_folder'
+    | 'wiki_space'
+    | 'wiki_node'
+    | 'file';
+
+/**
  * @description 树形组件节点
  */
 export interface TreeDataNode {
@@ -176,6 +188,11 @@ export interface TreeDataNode {
     url?: string;
     checkable?: boolean;
     selectable?: boolean;
+    // 懒加载扩展属性
+    isLeaf?: boolean;
+    sourceType?: TreeNodeSourceType;
+    spaceId?: string;
+    wikiToken?: string;
 }
 
 /**

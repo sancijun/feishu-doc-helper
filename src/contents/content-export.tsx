@@ -1,14 +1,18 @@
-import React, { useEffect, useState } from 'react';
+import React, { useState } from 'react';
 import { Button, Tooltip, Modal, Tree, notification, Progress } from 'antd';
 import { FontAwesomeIcon } from '@fortawesome/react-fontawesome';
 import { faShareFromSquare } from '@fortawesome/free-regular-svg-icons';
 import { faRefresh, faFileLines, faFileExcel, faFolder } from '@fortawesome/free-solid-svg-icons';
 import type { PlasmoCSConfig } from 'plasmo';
-import { getTreeData, loadAllFileList } from '../services/export-service';
-import type { FeishuFile, LoadProgress, TreeDataNode } from '../types/feishu';
-import { getFileExtensionByObjType, getFileTypeByObjType } from '../utils/common';
+import {
+    collectFilesForSelectedNodes,
+    getInitialRootNodes,
+    loadNodeChildren
+} from '../services/export-service';
+import type { LoadProgress, TreeDataNode } from '../types/feishu';
+import { getFileExtensionByObjType } from '../utils/common';
 import { createExportTask, download, waitForExportResult } from '../api/feishu-api';
-import { getCurrentTimestamp, getLocalStorageData, sleep } from '../utils/common';
+import { getCurrentTimestamp, sleep } from '../utils/common';
 import JSZip from 'jszip';
 import saveAs from 'file-saver';
 
@@ -42,22 +46,65 @@ export const getRootContainer = async () => {
 };
 
 /**
+ * 不可变更新树节点的子节点列表
+ */
+function updateTreeData(list: TreeDataNode[], key: React.Key, children: TreeDataNode[]): TreeDataNode[] {
+    return list.map(node => {
+        if (node.key === key) {
+            return {
+                ...node,
+                children,
+                isLeaf: children.length === 0
+            };
+        }
+        if (node.children) {
+            return {
+                ...node,
+                children: updateTreeData(node.children, key, children)
+            };
+        }
+        return node;
+    });
+}
+
+/**
+ * 提取最小勾选节点集合（若父目录已被勾选，则不再重复收集其下子节点）
+ */
+function getMinimalSelectedNodes(
+    nodes: TreeDataNode[],
+    checkedKeySet: Set<string>,
+    ancestorChecked = false
+): TreeDataNode[] {
+    const result: TreeDataNode[] = [];
+    for (const node of nodes) {
+        const isChecked = checkedKeySet.has(String(node.key));
+        if (isChecked && !ancestorChecked) {
+            result.push(node);
+            continue;
+        }
+        if (node.children && node.children.length > 0) {
+            result.push(...getMinimalSelectedNodes(node.children, checkedKeySet, ancestorChecked || isChecked));
+        }
+    }
+    return result;
+}
+
+/**
  * 导出菜单组件
  * @constructor
  */
 const Menu: React.FC = () => {
 
     const [isModalOpen, setIsModalOpen] = useState(false);
-    const [treeData, setTreeData] = useState<TreeDataNode[]>([]);
+    const [treeData, setTreeData] = useState<TreeDataNode[]>(() => getInitialRootNodes());
     const [checkedKeys, setCheckedKeys] = useState<React.Key[]>([]);
     const [selectedKeys, setSelectedKeys] = useState<React.Key[]>([]);
-    const [isRefreshing, setIsRefreshing] = useState(false);
-    const [refreshProgress, setRefreshProgress] = useState<LoadProgress | null>(null);
-    const [isLoading, setIsLoading] = useState(false);
+    const [expandedKeys, setExpandedKeys] = useState<React.Key[]>([]);
+    const [loadedKeys, setLoadedKeys] = useState<React.Key[]>([]);
     const [api, contextHolder] = notification.useNotification();
 
     /**
-     * 渲染加载/刷新进度通知内容
+     * 渲染加载/扫描进度通知内容
      */
     const renderProgressDescription = (progress: LoadProgress) => (
         <div>
@@ -85,20 +132,49 @@ const Menu: React.FC = () => {
     );
 
     /**
-     * 导出选定的文档
-     * @param {string[]} selectedTokens - 选定的文件 token 列表
+     * 按需扫描所选目录并导出文档
+     * @param {TreeDataNode[]} selectedNodes - 最小勾选节点集合
      */
-    async function onExportDocs(selectedTokens: string[]) {
-        console.log('onExportDocs: 开始导出，选定的 tokens:', selectedTokens);
+    async function onExportDocs(selectedNodes: TreeDataNode[]) {
+        console.log('onExportDocs: 开始按需导出，选定的节点:', selectedNodes);
         analytics.trackPageView('/export/start', '开始导出');
         const zip = new JSZip();
         try {
-            const fileList = await getLocalStorageData('feishuFileList') as FeishuFile[];
-            console.log('onExportDocs: 从缓存获取文件列表', fileList);
+            const hasFolder = selectedNodes.some(node => node.type === 'folder');
+            if (hasFolder) {
+                api.info({
+                    key: 'export-progress',
+                    message: '正在加载所选目录的文档...',
+                    description: renderProgressDescription({
+                        percent: 0,
+                        stage: '准备扫描所选目录...',
+                        fileCount: 0,
+                        folderCount: 0
+                    }),
+                    duration: 0,
+                });
+            }
 
-            const exportList = fileList.filter((file: FeishuFile) => selectedTokens.includes(file.obj_token));
+            const exportList = await collectFilesForSelectedNodes(selectedNodes, (progress) => {
+                api.info({
+                    key: 'export-progress',
+                    message: '正在加载所选目录的文档...',
+                    description: renderProgressDescription(progress),
+                    duration: 0,
+                });
+            });
 
             console.log(`onExportDocs: 待导出的文件列表，共 ${exportList.length} 个`, exportList);
+
+            if (exportList.length === 0) {
+                api.warning({
+                    key: 'export-progress',
+                    message: '未找到可导出的文档',
+                    description: '所选目录中没有可导出的文档，请重新选择。',
+                    duration: 4,
+                });
+                return;
+            }
 
             api.info({
                 key: 'export-progress',
@@ -183,138 +259,35 @@ const Menu: React.FC = () => {
     }
 
     /**
-     * 显示模态框
+     * 显示模态框（按需懒加载模式，直接打开）
      */
-    const showModal = async () => {
-        console.log('showModal: 尝试显示模态框');
-        try {
-            // 先尝试从缓存获取数据
-            const cachedData = await getTreeData();
-            console.log('showModal: 从缓存获取树形数据', cachedData);
-
-            if (cachedData && cachedData.length > 0) {
-                // 有缓存数据，先显示
-                setTreeData(cachedData);
-                setIsModalOpen(true);
-                console.log('showModal: 使用缓存数据，并打开模态框');
-
-                // 后台异步检查是否需要更新数据
-                checkAndUpdateData();
-            } else {
-                // 没有缓存数据，提示用户开始加载
-                console.log('showModal: 没有缓存数据，开始加载');
-                api['info']({
-                    key: 'loading notification',
-                    message: '文档批量导出',
-                    description: '没有缓存数据，正在加载文件列表，请稍候...',
-                    duration: null,
-                });
-
-                // 开始加载数据
-                await loadDataAndShowModal();
-            }
-        } catch (error) {
-            console.error('showModal: 获取树形数据失败', error);
-            analytics.trackError('获取树形数据失败');
-            api['error']({
-                key: 'loading notification',
-                message: '文档批量导出',
-                description: '数据加载失败，请稍后重试或点击刷新按钮重新加载',
-                duration: 5,
-            });
+    const showModal = () => {
+        console.log('showModal: 打开按需导出模态框');
+        if (treeData.length === 0) {
+            setTreeData(getInitialRootNodes());
         }
+        setIsModalOpen(true);
     };
 
     /**
-     * 检查并更新数据
+     * 展开树节点时按需加载直接子节点
      */
-    const checkAndUpdateData = async () => {
-        console.log('checkAndUpdateData: 开始检查数据是否需要更新');
-        try {
-            // 检查数据是否需要更新（这里可以根据时间戳等判断）
-            const lastLoadTime = await getLocalStorageData('lastLoadTime') as number;
-            const now = Date.now();
-            const oneHour = 60 * 60 * 1000; // 1小时
-
-            if (!lastLoadTime || (now - lastLoadTime) > oneHour) {
-                console.log('checkAndUpdateData: 数据已过期，开始后台更新');
-                // 数据过期，后台更新
-                api['info']({
-                    key: 'background-update',
-                    message: '数据更新',
-                    description: '正在后台更新文件列表...',
-                    duration: 3,
-                });
-
-                await loadAllFileList();
-                const newData = await getTreeData();
-                if (newData && newData.length > 0) {
-                    setTreeData(newData);
-                    console.log('checkAndUpdateData: 后台数据更新成功');
-                    api['success']({
-                        key: 'background-update',
-                        message: '数据更新',
-                        description: '文件列表已更新！',
-                        duration: 2,
-                    });
-                }
-            } else {
-                console.log('checkAndUpdateData: 数据未过期，无需更新');
-            }
-        } catch (error) {
-            console.error('checkAndUpdateData: 后台更新数据失败', error);
-            analytics.trackError('后台更新数据失败');
-            // 静默失败，不影响用户体验
+    const onLoadData = async (treeNode: any) => {
+        const node = treeNode as TreeDataNode;
+        if (node.children && node.children.length > 0) {
+            return;
         }
-    };
+        const children = await loadNodeChildren(node);
+        setTreeData(origin => updateTreeData(origin, node.key, children));
+        setLoadedKeys(prev => (prev.includes(node.key) ? prev : [...prev, node.key]));
 
-    /**
-     * 加载数据并显示模态框
-     */
-    const loadDataAndShowModal = async () => {
-        console.log('loadDataAndShowModal: 开始加载数据');
-        setIsLoading(true);
-        try {
-            await loadAllFileList((progress) => {
-                api['info']({
-                    key: 'loading notification',
-                    message: '文档批量导出',
-                    description: renderProgressDescription(progress),
-                    duration: null,
-                });
+        // 如果展开前父节点已被勾选，同步勾选刚加载出的子节点以保持复选框状态一致
+        if (checkedKeys.includes(node.key) && children.length > 0) {
+            setCheckedKeys(prev => {
+                const keySet = new Set(prev);
+                children.forEach(child => keySet.add(child.key));
+                return Array.from(keySet);
             });
-            const data = await getTreeData();
-            console.log('loadDataAndShowModal: 获取树形数据成功', data);
-
-            if (data && data.length > 0) {
-                setTreeData(data);
-                setIsModalOpen(true);
-                api['success']({
-                    key: 'loading notification',
-                    message: '文档批量导出',
-                    description: '文件列表加载完成！',
-                    duration: 2,
-                });
-            } else {
-                api['warning']({
-                    key: 'loading notification',
-                    message: '文档批量导出',
-                    description: '未找到可导出的文件，请检查您的权限或稍后重试',
-                    duration: 5,
-                });
-            }
-        } catch (error) {
-            console.error('loadDataAndShowModal: 加载数据失败', error);
-            analytics.trackError('加载数据失败');
-            api['error']({
-                key: 'loading notification',
-                message: '文档批量导出',
-                description: '数据加载失败，请稍后重试',
-                duration: 5,
-            });
-        } finally {
-            setIsLoading(false);
-            console.log('loadDataAndShowModal: 加载过程结束');
         }
     };
 
@@ -325,11 +298,18 @@ const Menu: React.FC = () => {
         setIsModalOpen(false);
         console.log('handleOk: 确认导出，选中的 keys:', checkedKeys);
         if (!checkedKeys.length) {
-            console.log('handleOk: 未选择任何文件，操作取消');
+            console.log('handleOk: 未选择任何文件或目录，操作取消');
             return;
         }
 
-        onExportDocs(checkedKeys.map(key => key.toString()));
+        const checkedKeySet = new Set(checkedKeys.map(key => String(key)));
+        const selectedNodes = getMinimalSelectedNodes(treeData, checkedKeySet);
+        if (selectedNodes.length === 0) {
+            console.log('handleOk: 未匹配到有效节点，操作取消');
+            return;
+        }
+
+        onExportDocs(selectedNodes);
     };
 
     /**
@@ -342,73 +322,20 @@ const Menu: React.FC = () => {
     };
 
     /**
-     * 刷新文件列表
+     * 重置目录树以便重新按需拉取最新目录
      */
-    const handleRefresh = async () => {
-        if (isRefreshing) {
-            return;
-        }
-        console.log('handleRefresh: 开始刷新文件列表');
-        setIsRefreshing(true);
-        const initialProgress: LoadProgress = {
-            percent: 0,
-            stage: '准备刷新文件列表...',
-            fileCount: 0,
-            folderCount: 0
-        };
-        setRefreshProgress(initialProgress);
-        let latestProgress: LoadProgress = initialProgress;
-
-        try {
-            // 清除缓存，强制重新加载
-            await new Promise<void>(resolve => chrome.storage.local.remove(['lastLoadTime', 'feishuFileList', 'feishuFolderList', 'feishuTreeData'], () => resolve()));
-            console.log('handleRefresh: 已清除本地缓存');
-
-            api['info']({
-                key: 'refresh notification',
-                message: '刷新文件列表',
-                description: renderProgressDescription(initialProgress),
-                duration: null,
-            });
-
-            // 重新加载文件列表
-            await loadAllFileList((progress) => {
-                latestProgress = progress;
-                setRefreshProgress(progress);
-                api['info']({
-                    key: 'refresh notification',
-                    message: '刷新文件列表',
-                    description: renderProgressDescription(progress),
-                    duration: null,
-                });
-            });
-            console.log('handleRefresh: 文件列表重新加载完成');
-
-            // 重新获取树形数据
-            const data = await getTreeData();
-            setTreeData(data);
-            console.log('handleRefresh: 树形数据重新生成完成');
-
-            api['success']({
-                key: 'refresh notification',
-                message: '刷新文件列表',
-                description: `文件列表刷新完成，共加载 ${latestProgress.fileCount} 个文件！`,
-                duration: 3,
-            });
-        } catch (error) {
-            console.error('handleRefresh: 刷新文件列表失败', error);
-            analytics.trackError('刷新文件列表失败');
-            api['error']({
-                key: 'refresh notification',
-                message: '刷新文件列表',
-                description: '刷新失败，请稍后重试',
-                duration: 3,
-            });
-        } finally {
-            setIsRefreshing(false);
-            setRefreshProgress(null);
-            console.log('handleRefresh: 刷新过程结束');
-        }
+    const handleRefresh = () => {
+        console.log('handleRefresh: 重置目录树');
+        setLoadedKeys([]);
+        setExpandedKeys([]);
+        setCheckedKeys([]);
+        setTreeData(getInitialRootNodes());
+        api['success']({
+            key: 'refresh notification',
+            message: '目录已重置',
+            description: '展开文件夹即可重新拉取最新目录内容。',
+            duration: 2,
+        });
     };
 
     /**
@@ -443,20 +370,17 @@ const Menu: React.FC = () => {
                         height: '28px',
                         width: '28px'
                     }} 
-                    loading={isLoading}
-                    disabled={isLoading}
                 />
             </Tooltip>
             <Modal 
                 title={
-                    <div style={{ display: 'flex' }}>
-                        <span style={{ fontSize: '16px', fontWeight: '600' }}>选择要导出的文件</span>
-                        <Tooltip title="刷新文件列表">
+                    <div style={{ display: 'flex', alignItems: 'center' }}>
+                        <span style={{ fontSize: '16px', fontWeight: '600' }}>选择要导出的文件或文件夹</span>
+                        <Tooltip title="重置目录树（重新按需拉取）">
                             <Button 
                                 type="text" 
                                 icon={<FontAwesomeIcon icon={faRefresh} />}
                                 onClick={handleRefresh}
-                                loading={isRefreshing}
                                 style={{ color: 'var(--icon-n2)'}}
                             />
                         </Tooltip>
@@ -464,57 +388,28 @@ const Menu: React.FC = () => {
                 }
                 open={isModalOpen} 
                 onOk={handleOk} 
-                okText='确认' 
-                okButtonProps={{ disabled: isRefreshing }}
+                okText='确认导出' 
                 onCancel={handleCancel} 
                 cancelText='取消'
                 width={600}
                 style={{ top: 20 }}
             >
-                {isRefreshing && refreshProgress && (
-                    <div
-                        style={{
-                            marginTop: '12px',
-                            padding: '10px 12px',
-                            backgroundColor: '#fafafa',
-                            border: '1px solid #f0f0f0',
-                            borderRadius: '6px'
-                        }}
-                    >
-                        <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: '12px', marginBottom: '4px' }}>
-                            <span style={{ fontWeight: 500 }}>{refreshProgress.stage}</span>
-                            <span style={{ color: '#8c8c8c' }}>
-                                已发现 {refreshProgress.fileCount} 个文件，{refreshProgress.folderCount} 个文件夹
-                            </span>
-                        </div>
-                        <Progress percent={refreshProgress.percent} size="small" status="active" />
-                        {refreshProgress.currentItem && (
-                            <div
-                                style={{
-                                    fontSize: '12px',
-                                    color: '#8c8c8c',
-                                    marginTop: '2px',
-                                    overflow: 'hidden',
-                                    textOverflow: 'ellipsis',
-                                    whiteSpace: 'nowrap'
-                                }}
-                                title={refreshProgress.currentItem}
-                            >
-                                当前扫描：{refreshProgress.currentItem}
-                            </div>
-                        )}
-                    </div>
-                )}
-                <div style={{ maxHeight: '400px', overflow: 'auto', marginTop: '15px', marginBottom: '15px' }}>
+                <div style={{ fontSize: '12px', color: '#8c8c8c', marginTop: '8px' }}>
+                    按需加载模式：展开目录浏览，或直接勾选文件夹后点确认，仅扫描所选目录内的文档。
+                </div>
+                <div style={{ maxHeight: '400px', overflow: 'auto', marginTop: '12px', marginBottom: '15px' }}>
                     <Tree
                         checkable
+                        loadData={onLoadData}
+                        loadedKeys={loadedKeys}
+                        expandedKeys={expandedKeys}
+                        onExpand={(keys) => setExpandedKeys(keys)}
                         onCheck={onCheck}
                         checkedKeys={checkedKeys}
                         onSelect={onSelect}
                         selectedKeys={selectedKeys}
                         treeData={treeData}
                         showIcon={false}
-                        defaultExpandAll={false}
                         height={350}
                         itemHeight={28}
                         blockNode={true}
